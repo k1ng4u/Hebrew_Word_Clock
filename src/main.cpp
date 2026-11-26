@@ -1,62 +1,177 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
 #include <time.h>
 #include <LittleFS.h>
 #include <GxEPD2_BW.h>
 #include <esp_sleep.h>
 
-// https://wiki.seeedstudio.com/xiao_075inch_epaper_panel/
-
-// WiFi Credentials
-const char* ssid = "XXXX";
-const char* password = "YYYY";
-
-// NTP Server settings
+// ==============================================================
+// Configuration
+// ==============================================================
 const char* ntpServer = "pool.ntp.org";
 const char* tzInfo = "IST-2IDT,M3.4.4/26,M10.5.0";
-const long  gmtOffset_sec = 7200;      // Israel Time (UTC+2)
-const int   daylightOffset_sec = 3600; // DST
 
-// RTC memory to remember sync status across deep sleep
-RTC_DATA_ATTR bool timeSynchronized = false; 
+// Open-Meteo API for Kiryat Gat (31.61, 34.76)
+const char* weatherUrl = "https://api.open-meteo.com/v1/forecast?latitude=31.61&longitude=34.76&daily=apparent_temperature_max,apparent_temperature_min,precipitation_sum,precipitation_probability_max&timezone=Asia%2FJerusalem&forecast_days=1";
+
+// Re-sync NTP and weather every 180 wakeups (~3 hours)
+const int SYNC_INTERVAL_WAKEUPS = 180;
+
+// Set to true to show the clothing tip only between 06:00 and 10:00
+const bool SHOW_TIP_ONLY_MORNING = true;
+
+// ==============================================================
+// RTC Memory (Persists across Deep Sleep)
+// ==============================================================
+RTC_DATA_ATTR bool timeSynchronized = false;
+RTC_DATA_ATTR int wakeupsSinceSync = 0;
+RTC_DATA_ATTR int activeTipId = -1; // -1 = none, 0..5 = tip index
+
+const char* TIP_FILES[] = {
+    "/tip_rain.bmp",     // 0
+    "/tip_heatwave.bmp", // 1
+    "/tip_cold.bmp",     // 2
+    "/tip_layers.bmp",   // 3
+    "/tip_hot.bmp",      // 4
+    "/tip_nice.bmp"      // 5
+};
 
 // E-Ink display initialization for Seeed Studio 7.5"
-GxEPD2_BW<GxEPD2_750_T7, GxEPD2_750_T7::HEIGHT> display(GxEPD2_750_T7(/*CS=*/ D1, /*DC=*/ D3, /*RST=*/ D0, /*BUSY=*/ D2));
+GxEPD2_BW<GxEPD2_750_T7, GxEPD2_750_T7::HEIGHT> display(
+    GxEPD2_750_T7(/*CS=*/ D1, /*DC=*/ D3, /*RST=*/ D0, /*BUSY=*/ D2)
+);
 
-void syncTimeFromNTP() {
+// ==============================================================
+// Network: Credentials, NTP & Weather Sync
+// ==============================================================
+bool loadWifiCredentials(String &outSsid, String &outPassword) {
+    File file = LittleFS.open("/wifi.json", "r");
+    if (!file) {
+        Serial.println("[WIFI] Failed to open /wifi.json");
+        return false;
+    }
+
+    JsonDocument doc;
+    DeserializationError error = deserializeJson(doc, file);
+    file.close();
+
+    if (error) {
+        Serial.printf("[WIFI] Failed to parse /wifi.json: %s\n", error.c_str());
+        return false;
+    }
+
+    outSsid = doc["ssid"] | "";
+    outPassword = doc["password"] | "";
+
+    if (outSsid.isEmpty()) {
+        Serial.println("[WIFI] SSID is missing in /wifi.json");
+        return false;
+    }
+    return true;
+}
+
+void fetchWeatherTip() {
+    WiFiClientSecure client;
+    client.setInsecure(); // Skip certificate validation for lightweight ESP32 requests
+
+    HTTPClient http;
+    http.setTimeout(5000);
+
+    if (!http.begin(client, weatherUrl)) {
+        Serial.println("[WEATHER] HTTP begin failed.");
+        return;
+    }
+
+    int httpCode = http.GET();
+    if (httpCode == HTTP_CODE_OK) {
+        String payload = http.getString();
+        JsonDocument doc;
+        DeserializationError error = deserializeJson(doc, payload);
+
+        if (!error) {
+            float tempMax = doc["daily"]["apparent_temperature_max"][0] | 22.0f;
+            float tempMin = doc["daily"]["apparent_temperature_min"][0] | 15.0f;
+            float precipSum = doc["daily"]["precipitation_sum"][0] | 0.0f;
+            int precipProb = doc["daily"]["precipitation_probability_max"][0] | 0;
+
+            Serial.printf("[WEATHER] Max: %.1fC, Min: %.1fC, Rain: %.1fmm (%d%%)\n",
+                          tempMax, tempMin, precipSum, precipProb);
+
+            // Priority-based decision tree
+            if (precipProb >= 45 && precipSum >= 1.0f) {
+                activeTipId = 0; // tip_rain
+            } else if (tempMax >= 33.0f) {
+                activeTipId = 1; // tip_heatwave
+            } else if (tempMax <= 17.0f) {
+                activeTipId = 2; // tip_cold
+            } else if (tempMin <= 15.0f && (tempMax - tempMin) >= 9.0f) {
+                activeTipId = 3; // tip_layers
+            } else if (tempMax >= 26.0f) {
+                activeTipId = 4; // tip_hot
+            } else {
+                activeTipId = 5; // tip_nice
+            }
+            Serial.printf("[WEATHER] Selected Tip ID: %d\n", activeTipId);
+        } else {
+            Serial.printf("[WEATHER] JSON parse error: %s\n", error.c_str());
+        }
+    } else {
+        Serial.printf("[WEATHER] HTTP GET failed, code: %d\n", httpCode);
+    }
+
+    http.end();
+}
+
+void syncTimeAndWeather() {
+    String wifiSsid, wifiPassword;
+    if (!loadWifiCredentials(wifiSsid, wifiPassword)) {
+        Serial.println("[WIFI] Aborting sync due to missing credentials.");
+        return;
+    }
+
     Serial.println("[WIFI] Attempting to connect to WiFi...");
-    WiFi.begin(ssid, password);
-    
+    WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+
     int retries = 0;
     while (WiFi.status() != WL_CONNECTED && retries < 20) {
         delay(500);
         Serial.print(".");
         retries++;
     }
-    
+
     if (WiFi.status() == WL_CONNECTED) {
         Serial.println("\n[WIFI] Connected successfully!");
-        
-        configTzTime(tzInfo, ntpServer); // סנכרון זמן מול השרת עם אזור הזמן שלנו
-        
+
+        configTzTime(tzInfo, ntpServer);
+
         struct tm timeinfo;
         int retry = 0;
-        // ממתינים עד 10 שניות כדי לוודא שהזמן ירד בהצלחה
         while (!getLocalTime(&timeinfo, 1000) && retry < 10) {
             Serial.print(".");
             retry++;
         }
-        
+
         if (retry < 10) {
             timeSynchronized = true;
             Serial.println("\n[NTP] Time synchronized successfully!");
         }
+
+        // Fetch weather during the same Wi-Fi session
+        fetchWeatherTip();
+    } else {
+        Serial.println("\n[WIFI] Connection failed.");
     }
+
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
 }
 
-// Helpers for BMP reading
+// ==============================================================
+// BMP Helpers
+// ==============================================================
 uint16_t read16(File& f) {
     uint16_t result;
     ((uint8_t *)&result)[0] = f.read();
@@ -73,7 +188,6 @@ uint32_t read32(File& f) {
     return result;
 }
 
-// קורא את מידות התמונה כדי שנוכל לחשב היכן לשבור שורות
 void getBmpDim(const char *filename, int32_t &w, int32_t &h) {
     w = 0; h = 0;
     File bmpFS = LittleFS.open(filename, "r");
@@ -84,7 +198,7 @@ void getBmpDim(const char *filename, int32_t &w, int32_t &h) {
         read32(bmpFS);
         read32(bmpFS);
         w = read32(bmpFS);
-        h = abs((int32_t)read32(bmpFS)); 
+        h = abs((int32_t)read32(bmpFS));
     }
     bmpFS.close();
 }
@@ -100,7 +214,7 @@ void drawBmp(const char *filename, int16_t x, int16_t y) {
         read32(bmpFS);
         int32_t w = read32(bmpFS);
         int32_t h = abs((int32_t)read32(bmpFS));
-        if (read16(bmpFS) == 1 && read16(bmpFS) == 1) { 
+        if (read16(bmpFS) == 1 && read16(bmpFS) == 1) {
             bmpFS.seek(seekOffset);
             uint16_t padding = (4 - ((w + 7) / 8) % 4) % 4;
             uint8_t lineBuffer[(w + 7) / 8 + padding];
@@ -109,7 +223,7 @@ void drawBmp(const char *filename, int16_t x, int16_t y) {
                 uint8_t *bptr = lineBuffer;
                 uint8_t mask = 0x80;
                 for (int32_t col = 0; col < w; col++) {
-                    if (!(*bptr & mask)) { 
+                    if (!(*bptr & mask)) {
                         display.drawPixel(x + col, y + (h - 1 - row), GxEPD_BLACK);
                     }
                     mask >>= 1;
@@ -124,7 +238,6 @@ void drawBmp(const char *filename, int16_t x, int16_t y) {
     bmpFS.close();
 }
 
-// מבנה נתונים שישמור איך לסדר את השורות על המסך
 struct LineInfo {
     int startIndex;
     int wordCount;
@@ -132,39 +245,37 @@ struct LineInfo {
     int maxHeight;
 };
 
+// ==============================================================
+// Main Routine
+// ==============================================================
 void setup() {
     Serial.begin(115200);
 
-    // טעינת אזור הזמן לזיכרון מיד בהתעוררות כדי שיחול על השעון הפנימי
+    // Load Israel timezone immediately on wakeup
     setenv("TZ", tzInfo, 1);
     tzset();
 
-    // ==============================================================
-    // 1. מנגנון חלון זמן לעדכונים (OTA / USB Flash Grace Period)
-    // ==============================================================
+    // 1. Cold boot grace period for USB flashing (skip delay on timer wakeup)
     esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-    
     if (wakeup_reason != ESP_SLEEP_WAKEUP_TIMER) {
-        // המכשיר התעורר בגלל כפתור RESET או חיבור לחשמל
         Serial.println("\n[SYSTEM] Cold boot or Reset detected!");
         Serial.println("[SYSTEM] Waiting 20 seconds to allow code updates...");
-        delay(20000); 
+        delay(20000);
         Serial.println("[SYSTEM] Grace period over. Resuming boot.");
-    } else {
-        // המכשיר התעורר משינה כי עברה דקה (שעון מעורר)
-        delay(1500); // השהייה קלה רק כדי שהמחשב יספיק לזהות את ה-USB אם נרצה לוגים
-        Serial.println("\n[SYSTEM] Woke up from deep sleep (Minute update). Fast execution.");
     }
 
-    // ==============================================================
-    // 2. אתחול והכנת נתונים
-    // ==============================================================
+    // 2. Mount filesystem & periodic sync
     if (!LittleFS.begin(true)) {
         Serial.println("[ERROR] LittleFS Mount Failed!");
         return;
     }
 
-    if (!timeSynchronized) syncTimeFromNTP();
+    if (!timeSynchronized || wakeupsSinceSync >= SYNC_INTERVAL_WAKEUPS) {
+        syncTimeAndWeather();
+        wakeupsSinceSync = 0;
+    } else {
+        wakeupsSinceSync++;
+    }
 
     struct tm timeinfo;
     if (!getLocalTime(&timeinfo)) return;
@@ -179,100 +290,81 @@ void setup() {
     String min1Key = "";
     String min2Key = "";
     String min3Key = "";
-    
-    // ==============================================================
-    // לוגיקת בחירת המילים - תקינות תחבירית מלאה בעברית
-    // ==============================================================
+
+    // Hebrew grammar logic
     if (m == 0) {
-        min1Key = "exactly";        // "בדיוק"
+        min1Key = "exactly";
     } else if (m == 15) {
-        min1Key = "quarter";        // "ורבע"
+        min1Key = "quarter";
     } else if (m == 30) {
-        min1Key = "half";           // "וחצי"
+        min1Key = "half";
     } else if (m == 1) {
-        min1Key = "and_1_minute";   // "ודקה"
+        min1Key = "and_1_minute";
     } else if (m == 2) {
-        min1Key = "and_2_minutes";  // "ושתי דקות"
+        min1Key = "and_2_minutes";
     } else {
-        int tens = (m / 10) * 10; // עשרות: 10, 20, 30, 40, 50
-        int units = m % 10;       // יחידות: 1 עד 9
-        
+        int tens = (m / 10) * 10;
+        int units = m % 10;
+
         if (m >= 11 && m <= 19) {
-            // 11 עד 19: "ואחת עשרה", "ושתים עשרה" וכו'
-            min1Key = "and_" + String(m); 
+            min1Key = "and_" + String(m);
         } else {
-            // טיפול בעשרות (למשל 20, 40) - חובה להוסיף ו' החיבור!
             if (tens > 0) {
-                min1Key = "and_" + String(tens); // מחפש קובץ "and_20" ("ועשרים")
+                min1Key = "and_" + String(tens);
             }
-            
-            // טיפול ביחידות (1-9)
             if (units > 0 && tens == 0) {
-                // דקות 3-9: "ושלוש", "ותשע"
-                min1Key = "and_" + String(units); 
+                min1Key = "and_" + String(units);
             } else if (units > 0 && tens > 0) {
-                // דקות מעורבות כמו 21, 45: "ואחת", "וחמש"
-                min2Key = "and_" + String(units); 
+                min2Key = "and_" + String(units);
             }
         }
-        // הוספת המילה "דקות" בסוף המשפט
-        min3Key = "minutes"; 
+        min3Key = "minutes";
     }
 
     String podKey = "night";
-    if (h >= 0 && h < 5) podKey = "early_morning";
-    else if (h >= 5 && h < 12) podKey = "morning";
+    if (h >= 5 && h < 12) podKey = "morning";
     else if (h >= 12 && h < 16) podKey = "noon";
     else if (h >= 16 && h < 20) podKey = "afternoon";
     else if (h >= 20 && h <= 23) podKey = "evening";
 
-    // איסוף המילים שצריך להדפיס למערך
     String activeWords[5];
     int totalWords = 0;
-    
+
     activeWords[totalWords++] = "/" + hourKey + ".bmp";
     if (min1Key != "") activeWords[totalWords++] = "/" + min1Key + ".bmp";
     if (min2Key != "") activeWords[totalWords++] = "/" + min2Key + ".bmp";
     if (min3Key != "") activeWords[totalWords++] = "/" + min3Key + ".bmp";
     activeWords[totalWords++] = "/" + podKey + ".bmp";
 
-    // הוצאת מידות (רוחב וגובה) מכל תמונה
     int32_t wordW[5], wordH[5];
     for (int i = 0; i < totalWords; i++) {
         getBmpDim(activeWords[i].c_str(), wordW[i], wordH[i]);
     }
 
-    // ==============================================================
-    // 3. אלגוריתם Word Wrap חכם וכיוונון מרווחים
-    // ==============================================================
-    const int MAX_SCREEN_WIDTH = 760; // 40 פיקסלים שוליים בסך הכל למראה מאוורר
-    const int WORD_SPACING = 30;      // הרווח האופקי בין מילה למילה באותה שורה
-    const int LINE_SPACING = 20;      // הרווח האנכי בין השורות
-    
+    // 3. Word Wrap calculation
+    const int MAX_SCREEN_WIDTH = 760;
+    const int WORD_SPACING = 20; // Adjusted for tight X-crop in Python
+    const int LINE_SPACING = 20;
+    const int TIP_GAP = 45;      // Vertical space between clock text and weather tip
+
     LineInfo lines[5];
     int lineCount = 0;
-    
     int currentLineWidth = 0;
     int currentLineMaxH = 0;
     int currentStartIndex = 0;
     int currentWordCount = 0;
 
     for (int i = 0; i < totalWords; i++) {
-        // חישוב רוחב המילה הנוכחית + רווח (אם זו לא המילה הראשונה בשורה)
         int addedWidth = wordW[i] + (currentWordCount > 0 ? WORD_SPACING : 0);
-        
-        // חריגה מהמסך? נשבור שורה (אלא אם זו המילה הראשונה בה)
+
         if (currentLineWidth + addedWidth > MAX_SCREEN_WIDTH && currentWordCount > 0) {
             lines[lineCount] = {currentStartIndex, currentWordCount, currentLineWidth, currentLineMaxH};
             lineCount++;
-            
-            // פתיחת שורה חדשה
             currentStartIndex = i;
             currentWordCount = 1;
             currentLineWidth = wordW[i];
             currentLineMaxH = wordH[i];
         } else {
-            // צירוף המילה לשורה הנוכחית
             currentLineWidth += addedWidth;
             if (wordH[i] > currentLineMaxH) currentLineMaxH = wordH[i];
             currentWordCount++;
@@ -283,61 +375,68 @@ void setup() {
         lineCount++;
     }
 
-    // חישוב הגובה הכולל של הבלוק כדי למרכז אותו באמצע המסך (ציר Y)
+    // Determine whether to display the weather tip
+    bool showTip = (activeTipId >= 0 && activeTipId <= 5);
+    if (SHOW_TIP_ONLY_MORNING && (h < 6 || h >= 10)) {
+        showTip = false;
+    }
+
+    int32_t tipW = 0, tipH = 0;
+    if (showTip) {
+        getBmpDim(TIP_FILES[activeTipId], tipW, tipH);
+        if (tipW == 0 || tipH == 0) showTip = false;
+    }
+
+    // Calculate total vertical height (clock block + optional tip)
     int totalBlockHeight = 0;
     for (int i = 0; i < lineCount; i++) {
         totalBlockHeight += lines[i].maxHeight;
     }
     totalBlockHeight += (lineCount - 1) * LINE_SPACING;
-    
-    // נקודת ההתחלה האנכית המושלמת
-    int currentY = (480 - totalBlockHeight) / 2; 
 
-    // ==============================================================
-    // 4. הדפסה למסך (מימין לשמאל - RTL)
-    // ==============================================================
+    if (showTip) {
+        totalBlockHeight += TIP_GAP + tipH;
+    }
+
+    int currentY = (480 - totalBlockHeight) / 2;
+
+    // 4. Render to E-Ink (No rotation, RTL)
     display.init(115200);
     display.fillScreen(GxEPD_WHITE);
     display.firstPage();
 
     do {
-        int tempY = currentY; 
-        
+        int tempY = currentY;
+
         for (int i = 0; i < lineCount; i++) {
-            // מירכוז אופקי של השורה הספציפית הזו
             int lineStartX = (800 - lines[i].totalWidth) / 2;
-            
-            // מתחילים מהקצה הימני של הבלוק וזזים שמאלה
             int currentX = lineStartX + lines[i].totalWidth;
-            
+
             for (int w = 0; w < lines[i].wordCount; w++) {
                 int wordIdx = lines[i].startIndex + w;
-                
-                // תזוזה שמאלה כדי לפנות מקום למילה
-                currentX -= wordW[wordIdx]; 
-                
+                currentX -= wordW[wordIdx];
                 drawBmp(activeWords[wordIdx].c_str(), currentX, tempY);
-                
-                // תזוזה נוספת שמאלה עבור הרווח למילה הבאה
-                currentX -= WORD_SPACING; 
+                currentX -= WORD_SPACING;
             }
-            // ירידה לשורה הבאה
             tempY += lines[i].maxHeight + LINE_SPACING;
         }
+
+        // Draw centered weather tip below clock text
+        if (showTip) {
+            tempY += (TIP_GAP - LINE_SPACING);
+            int tipX = (800 - tipW) / 2;
+            drawBmp(TIP_FILES[activeTipId], tipX, tempY);
+        }
     } while (display.nextPage());
-    
+
     display.powerOff();
-    
-    // ==============================================================
-    // 5. חזרה לשינה עמוקה עד לתחילת הדקה הבאה בדיוק
-    // ==============================================================
-    int secondsToNextMinute = 60 - timeinfo.tm_sec; 
-    
-    // הגנה מבאגים: אם החישוב חריג, נישן 60 שניות (עדכון רגיל)
+
+    // 5. Deep sleep until the start of the next minute
+    int secondsToNextMinute = 60 - timeinfo.tm_sec;
     if (secondsToNextMinute <= 0 || secondsToNextMinute > 60) {
         secondsToNextMinute = 60;
     }
-    
+
     Serial.printf("[SYSTEM] Routine complete. Deep sleeping for %d seconds...\n", secondsToNextMinute);
     esp_sleep_enable_timer_wakeup(secondsToNextMinute * 1000000ULL);
     esp_deep_sleep_start();
